@@ -1,8 +1,25 @@
-files
-/files
+# Virtual environments and build output
 venv/
 venv
+/venv
 dist/
-build/
 /dist
+build/
 /build
+__pycache__/
+*.pyc
+
+# Student assignment files
+files
+/files
+
+# Upload reports contain student usernames and must not be committed.
+moodle_upload_report_*.txt
+
+# Local settings: holds a staff username and folder paths.
+config.json
+
+# Build output from publish.sh / local PyInstaller runs
+buildvenv/
+build_new/
+dist_new/

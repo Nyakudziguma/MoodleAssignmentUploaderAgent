@@ -14,6 +14,35 @@ from selenium.webdriver.chrome.service import Service
 from webdriver_manager.chrome import ChromeDriverManager
 from selenium.common.exceptions import TimeoutException, NoSuchElementException, WebDriverException
 
+# Document types the uploader will pick up, matching the formats Moodle's
+# built-in "document", "spreadsheet" and "presentation" groups allow.
+# Moodle still enforces its own per-assignment restriction on top of this;
+# see check_accepted_types().
+DEFAULT_EXTENSIONS = (
+    ".pdf "
+    ".doc .docx .odt .rtf .txt "
+    ".xls .xlsx .xlsm .ods .csv "
+    ".ppt .pptx .ppsx .odp"
+)
+
+# Never upload these even if they sit in the folder: temporary files left by
+# Word and Excel, and metadata files created by Windows and macOS.
+SKIP_PREFIXES = ("~$", ".~", "._")
+SKIP_NAMES = (".ds_store", "thumbs.db", "desktop.ini")
+
+
+def config_path():
+    """Where settings are stored.
+
+    A relative path breaks once the application is packaged, because the
+    working directory is wherever the user launched it from. Use a fixed
+    location under the user's home directory.
+    """
+    folder = os.path.join(os.path.expanduser("~"), ".moodle_uploader")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, "config.json")
+
+
 class MoodleUploaderApp:
     def __init__(self, root):
         self.root = root
@@ -22,13 +51,14 @@ class MoodleUploaderApp:
         self.root.resizable(True, True)
         
         # Configuration variables
-        self.moodle_url = tk.StringVar(value="http://myaoc1.accsoncall.com")
+        self.moodle_url = tk.StringVar(value="https://myaoc1.accsoncall.com")
         self.username = tk.StringVar(value="")
         self.password = tk.StringVar(value="")
         self.course_id = tk.StringVar(value="")
         self.assignment_id = tk.StringVar(value="")
         self.folder_path = tk.StringVar(value="")
-        
+        self.extensions = tk.StringVar(value=DEFAULT_EXTENSIONS)
+
         # Status variables
         self.is_running = False
         self.driver = None
@@ -81,6 +111,15 @@ class MoodleUploaderApp:
         ttk.Label(config_frame, text="Files Folder:").grid(row=5, column=0, padx=5, pady=5, sticky="w")
         ttk.Entry(config_frame, textvariable=self.folder_path, width=40).grid(row=5, column=1, padx=5, pady=5, sticky="we")
         ttk.Button(config_frame, text="Browse", command=self.browse_folder).grid(row=5, column=2, padx=5, pady=5)
+
+        # File types to upload
+        ttk.Label(config_frame, text="File Types:").grid(row=6, column=0, padx=5, pady=5, sticky="w")
+        ttk.Entry(config_frame, textvariable=self.extensions, width=50).grid(row=6, column=1, padx=5, pady=5, sticky="we")
+        ttk.Button(config_frame, text="Reset",
+                   command=lambda: self.extensions.set(DEFAULT_EXTENSIONS)).grid(row=6, column=2, padx=5, pady=5)
+        ttk.Label(config_frame,
+                  text="Space or comma separated. Moodle still applies its own limit per assignment.",
+                  foreground="#57606a").grid(row=7, column=1, padx=5, sticky="w")
         
         # Buttons frame
         button_frame = ttk.Frame(main_frame)
@@ -121,12 +160,13 @@ class MoodleUploaderApp:
             "username": self.username.get(),
             "course_id": self.course_id.get(),
             "assignment_id": self.assignment_id.get(),
-            "folder_path": self.folder_path.get()
+            "folder_path": self.folder_path.get(),
+            "extensions": self.extensions.get()
         }
         
         try:
-            with open("config.json", "w") as f:
-                json.dump(config, f)
+            with open(config_path(), "w") as f:
+                json.dump(config, f, indent=2)
             self.log_message("Configuration saved successfully!")
             messagebox.showinfo("Success", "Configuration saved!")
         except Exception as e:
@@ -135,13 +175,14 @@ class MoodleUploaderApp:
     
     def load_config(self):
         try:
-            with open("config.json", "r") as f:
+            with open(config_path(), "r") as f:
                 config = json.load(f)
                 self.moodle_url.set(config.get("moodle_url", ""))
                 self.username.set(config.get("username", ""))
                 self.course_id.set(config.get("course_id", ""))
                 self.assignment_id.set(config.get("assignment_id", ""))
                 self.folder_path.set(config.get("folder_path", ""))
+                self.extensions.set(config.get("extensions", DEFAULT_EXTENSIONS))
             self.log_message("Configuration loaded successfully!")
         except FileNotFoundError:
             self.log_message("No saved configuration found.")
@@ -238,6 +279,25 @@ class MoodleUploaderApp:
         if not os.path.exists(self.folder_path.get()):
             messagebox.showerror("Error", "Selected folder does not exist!")
             return
+
+        url = self.moodle_url.get().strip().rstrip("/")
+        if url.startswith("http://"):
+            if not messagebox.askyesno(
+                "Insecure address",
+                "The Moodle address starts with http:// rather than https://.\n\n"
+                "Your username and password would be sent unencrypted.\n\n"
+                "Use https:// instead?\n\n"
+                "Yes  - switch to https:// (recommended)\n"
+                "No   - continue over http anyway"):
+                self.log_message("WARNING: continuing over an unencrypted connection.")
+            else:
+                url = "https://" + url[len("http://"):]
+                self.moodle_url.set(url)
+                self.log_message("Switched to https://")
+        elif not url.startswith("https://"):
+            url = "https://" + url
+            self.moodle_url.set(url)
+        self.moodle_url.set(url)
         
         # Start the upload process in a separate thread
         self.is_running = True
@@ -250,56 +310,158 @@ class MoodleUploaderApp:
         if self.driver:
             try:
                 self.driver.quit()
-            except:
+            except WebDriverException:
                 pass
-    
+
     def safe_click(self, element):
         """Click an element using JavaScript to avoid click interception"""
         self.driver.execute_script("arguments[0].click();", element)
 
+    def allowed_extensions(self):
+        """Parse the File Types box into a normalised set like {'.pdf', '.docx'}."""
+        raw = self.extensions.get().replace(",", " ").split()
+        out = set()
+        for item in raw:
+            item = item.strip().lower()
+            if not item:
+                continue
+            if not item.startswith("."):
+                item = "." + item
+            out.add(item)
+        return out
+
+    def collect_files(self):
+        """Return the files in the chosen folder that should be uploaded.
+
+        Replaces the old hard-coded '.pdf' filter. Skips sub-directories and
+        the temporary files Office and the operating system leave behind,
+        which would otherwise be treated as student submissions.
+        """
+        folder = self.folder_path.get()
+        wanted = self.allowed_extensions()
+
+        chosen, skipped = [], []
+        for name in sorted(os.listdir(folder)):
+            full = os.path.join(folder, name)
+
+            if not os.path.isfile(full):
+                continue
+            if name.lower() in SKIP_NAMES or name.startswith(SKIP_PREFIXES):
+                skipped.append((name, "temporary or system file"))
+                continue
+
+            ext = os.path.splitext(name)[1].lower()
+            if not ext:
+                skipped.append((name, "no file extension"))
+            elif wanted and ext not in wanted:
+                skipped.append((name, f"{ext} not in the File Types list"))
+            else:
+                chosen.append(name)
+
+        return chosen, skipped
+
+    def check_file_readable(self, path, max_bytes=None):
+        """Confirm a file can actually be uploaded before driving the browser.
+
+        A zero-byte or unreadable file previously failed deep inside Selenium
+        with an unhelpful message.
+        """
+        if not os.path.isfile(path):
+            return "file no longer exists"
+        size = os.path.getsize(path)
+        if size == 0:
+            return "file is empty (0 bytes)"
+        if max_bytes and size > max_bytes:
+            return (f"file is {size / 1048576:.1f} MB, over the "
+                    f"{max_bytes / 1048576:.0f} MB limit for this assignment")
+        try:
+            with open(path, "rb") as fh:
+                fh.read(1)
+        except OSError as exc:
+            return f"file cannot be read ({exc.strerror})"
+        return None
+
+    def check_accepted_types(self):
+        """Read the accepted file types Moodle shows on the submission page.
+
+        Moodle enforces its own per-assignment restriction, so a file this
+        application is willing to send may still be refused. Reading it here
+        lets us say so clearly instead of surfacing a generic Moodle error.
+        """
+        try:
+            notes = self.driver.find_elements(By.CSS_SELECTOR, ".fp-restrictions")
+            for note in notes:
+                text = note.text.strip()
+                if text:
+                    return text
+        except WebDriverException:
+            pass
+        return None
+
     def extract_username_from_filename(self, filename):
+        """Work out which student a file belongs to, from its name.
+
+        Handles the usual shapes: "sta0001.pdf", "sta0001_Tutorial3.docx",
+        "Tutorial3_sta0001.pdf".
+
+        Moodle usernames here are letters followed by digits (sta0001,
+        aoc26001), so look for that shape first. The previous approach of
+        taking the longest alphanumeric run picked the word "Tutorial" out of
+        "Tutorial_sta0001" and matched the wrong student.
         """
-        Extract username from filename. Supports multiple formats:
-        - username.pdf
-        - username_assignment.pdf
-        - assignment_username.pdf
-        - any filename containing a username pattern
-        """
-        # Remove file extension
         name_without_ext = os.path.splitext(filename)[0]
-        
-        # Try to find username patterns (alphanumeric, specific patterns, etc.)
-        # This regex looks for sequences of alphanumeric characters that could be usernames
-        username_patterns = re.findall(r'[a-zA-Z0-9]+', name_without_ext)
-        
-        if username_patterns:
-            # Return the longest alphanumeric pattern (most likely to be username)
-            return max(username_patterns, key=len)
-        
-        # If no patterns found, return the filename without extension
+
+        # Preferred: a token shaped like a username.
+        candidates = re.findall(r'[A-Za-z]{2,}[0-9]{2,}', name_without_ext)
+        if candidates:
+            # If several appear, the last is usually the identifier
+            # ("Tutorial3_sta0001" -> sta0001).
+            return candidates[-1]
+
+        # Otherwise fall back to the longest alphanumeric run, as before.
+        tokens = re.findall(r'[A-Za-z0-9]+', name_without_ext)
+        if tokens:
+            return max(tokens, key=len)
+
         return name_without_ext
 
     def find_student_row_by_username(self, username):
-        """Find student row by username in the table for Moodle 4.3"""
-        # Look for username in the username column (c3)
-        try:
-            username_cells = self.driver.find_elements(By.CSS_SELECTOR, "td.cell.c3.username")
-            for cell in username_cells:
-                if username in cell.text:
-                    return cell.find_element(By.XPATH, "./ancestor::tr")
-        except:
-            pass
-        
-        # Fallback: search all table cells for the username
-        try:
-            all_cells = self.driver.find_elements(By.CSS_SELECTOR, "td")
-            for cell in all_cells:
-                if username in cell.text:
-                    return cell.find_element(By.XPATH, "./ancestor::tr")
-        except:
-            pass
-        
-        raise Exception(f"Student with username '{username}' not found in grading table")
+        """Find the grading-table row belonging to exactly this username.
+
+        Matching is exact and case-insensitive. An earlier version used a
+        substring test, which meant "sta001" also matched "sta0010" and
+        "sta0011" and could attach a submission to the wrong student. If the
+        username is not found, or matches more than one row, this raises
+        rather than guessing.
+        """
+        target = username.strip().lower()
+
+        for selector in ("td.cell.c3.username", "td.username", "td"):
+            try:
+                cells = self.driver.find_elements(By.CSS_SELECTOR, selector)
+            except WebDriverException:
+                continue
+
+            matches = []
+            for cell in cells:
+                try:
+                    if cell.text.strip().lower() == target:
+                        matches.append(cell)
+                except WebDriverException:
+                    continue
+
+            if len(matches) == 1:
+                return matches[0].find_element(By.XPATH, "./ancestor::tr")
+            if len(matches) > 1:
+                raise Exception(
+                    f"username '{username}' matched {len(matches)} rows on the "
+                    f"grading page; refusing to guess which student is meant"
+                )
+
+        raise Exception(
+            f"no student with username '{username}' on this assignment's "
+            f"grading page - check the filename, and that the student is enrolled"
+        )
 
     def wait_for_grading_table(self):
         """Wait for the grading table to be fully loaded and ready with multiple fallbacks"""
@@ -628,12 +790,30 @@ class MoodleUploaderApp:
             self.wait_for_grading_table()
 
             # 3. GET LIST OF FILES
-            files = [f for f in os.listdir(self.folder_path.get()) if f.lower().endswith('.pdf')]
+            files, skipped = self.collect_files()
             total_files = len(files)
-            
+
+            if skipped:
+                self.log_message(f"Ignoring {len(skipped)} file(s) in the folder:")
+                for name, why in skipped[:10]:
+                    self.log_message(f"  - {name}: {why}")
+                if len(skipped) > 10:
+                    self.log_message(f"  ... and {len(skipped) - 10} more")
+
             if total_files == 0:
-                self.log_message("No PDF files found in the specified folder!")
+                self.log_message(
+                    "No matching files found. Check the folder, and the "
+                    "File Types box (currently: " + self.extensions.get() + ")"
+                )
                 return
+
+            self.log_message(f"Found {total_files} file(s) to upload.")
+
+            # Moodle applies its own restriction per assignment; report it so a
+            # rejection is understandable rather than mysterious.
+            restriction = self.check_accepted_types()
+            if restriction:
+                self.log_message(f"Moodle reports for this assignment: {restriction}")
             
             successful_uploads = []
             failed_uploads = []
@@ -655,6 +835,12 @@ class MoodleUploaderApp:
                 self.log_message(f"\n=== Processing Username: {username} ({i+1}/{total_files}) ===")
 
                 try:
+                    # Cheap checks first, so an unusable file fails here with a
+                    # clear reason rather than deep inside the browser session.
+                    problem = self.check_file_readable(full_file_path)
+                    if problem:
+                        raise Exception(problem)
+
                     # 5. FIND THE STUDENT'S ROW BY USERNAME
                     self.log_message("  Finding student row by username...")
                     student_row = self.find_student_row_by_username(username)
@@ -706,7 +892,7 @@ class MoodleUploaderApp:
                             self.wait_for_grading_table()
                             self.log_message(f"  ✅ Successfully uploaded for username: {username} (implied by return to grading page)")
                             successful_uploads.append((filename, username))
-                        except:
+                        except (TimeoutException, NoSuchElementException):
                             raise Exception("Save confirmation not found")
 
                     # 10. GO BACK TO GRADING LIST
@@ -723,12 +909,13 @@ class MoodleUploaderApp:
                     try:
                         self.driver.get(grading_url)
                         self.wait_for_grading_table()
-                    except:
+                    except (TimeoutException, WebDriverException) as exc:
+                        self.log_message(f"  Could not return to grading list ({exc.__class__.__name__}); retrying")
                         try:
                             self.driver.refresh()
                             self.wait_for_grading_table()
-                        except:
-                            pass
+                        except (TimeoutException, WebDriverException) as exc2:
+                            self.log_message(f"  Retry also failed: {exc2.__class__.__name__}")
 
                 time.sleep(3)
 
@@ -773,7 +960,7 @@ class MoodleUploaderApp:
             if self.driver:
                 try:
                     self.driver.quit()
-                except:
+                except WebDriverException:
                     pass
                 self.driver = None
 
