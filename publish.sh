@@ -134,6 +134,9 @@ $rows    </table>
           <strong>Feedback files</strong>. Feedback files are named after the student in the same
           way, and the assignment must have &ldquo;Feedback files&rdquo; enabled. Students are not
           notified unless you tick <strong>Notify students</strong>.</li>
+      <li>To upload marks, pick <strong>Grades</strong> and choose an Excel (.xlsx) or CSV
+          file with the headings <code>username</code> and <code>grade</code>. Existing grades
+          are replaced; blank cells are skipped. No folder is needed.</li>
       <li>Choose the folder, check the <strong>File Types</strong> box, and select
           <strong>Start Upload</strong>.</li>
       <li>When it finishes, use <strong>Download Report</strong> to save a record of what

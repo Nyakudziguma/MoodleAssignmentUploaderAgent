@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 import json
 import re
+import csv
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -29,6 +30,68 @@ DEFAULT_EXTENSIONS = (
 # Word and Excel, and metadata files created by Windows and macOS.
 SKIP_PREFIXES = ("~$", ".~", "._")
 SKIP_NAMES = (".ds_store", "thumbs.db", "desktop.ini")
+
+
+def read_grades(path):
+    """Read usernames and grades from an .xlsx or .csv file.
+
+    Uses the columns headed "username" and "grade" (or "mark"); without such a
+    header, the first two columns. Returns (rows, problems): rows is a list of
+    (username, grade), problems a list of (username, reason) for lines that
+    must not be uploaded. An empty grade never clears a grade in Moodle.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".csv":
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            table = list(csv.reader(fh))
+    elif ext in (".xlsx", ".xlsm"):
+        from openpyxl import load_workbook
+        book = load_workbook(path, read_only=True, data_only=True)
+        table = [list(row) for row in book.worksheets[0].iter_rows(values_only=True)]
+        book.close()
+    else:
+        raise ValueError("the grades file must be .xlsx or .csv (save old .xls files as .xlsx)")
+
+    def text(value):
+        return "" if value is None else str(value).strip()
+
+    name_col, grade_col = 0, 1
+    start = 0
+    if table:
+        header = [text(cell).lower() for cell in table[0]]
+        names = [i for i, h in enumerate(header) if h.replace(" ", "") == "username"]
+        grades = [i for i, h in enumerate(header) if h in ("grade", "grades", "mark", "marks")]
+        if names and grades:
+            name_col, grade_col, start = names[0], grades[0], 1
+        elif names or grades:
+            raise ValueError('the first row needs both a "username" and a "grade" heading')
+
+    found, problems = {}, []
+    for number, row in enumerate(table[start:], start + 1):
+        username = text(row[name_col]) if len(row) > name_col else ""
+        raw = text(row[grade_col]) if len(row) > grade_col else ""
+        if not username and not raw:
+            continue
+        if not username:
+            problems.append((f"row {number}", "no username"))
+            continue
+        try:
+            grade = float(raw)
+            if not 0 <= grade < float("inf") or abs(grade - round(grade, 2)) > 1e-9:
+                raise ValueError
+        except ValueError:
+            reason = f"'{raw}' is not a grade (0 or more, at most 2 decimals)" if raw else "no grade"
+            problems.append((username, reason))
+            continue
+        found.setdefault(username.lower(), []).append((username, grade))
+
+    rows = []
+    for entries in found.values():
+        if len({grade for _, grade in entries}) > 1:
+            problems.append((entries[0][0], "listed more than once with different grades"))
+        else:
+            rows.append(entries[0])
+    return rows, problems
 
 
 def config_path():
@@ -60,6 +123,7 @@ class MoodleUploaderApp:
         self.extensions = tk.StringVar(value=DEFAULT_EXTENSIONS)
         self.mode = tk.StringVar(value="submission")  # or "feedback"
         self.notify_students = tk.BooleanVar(value=False)
+        self.grades_path = tk.StringVar(value="")
 
         # Status variables
         self.is_running = False
@@ -130,9 +194,15 @@ class MoodleUploaderApp:
         ttk.Radiobutton(mode_frame, text="Student submissions", value="submission",
                         variable=self.mode).pack(side=tk.LEFT, padx=(0, 15))
         ttk.Radiobutton(mode_frame, text="Feedback files", value="feedback",
+                        variable=self.mode).pack(side=tk.LEFT, padx=(0, 15))
+        ttk.Radiobutton(mode_frame, text="Grades", value="grades",
                         variable=self.mode).pack(side=tk.LEFT)
-        ttk.Checkbutton(config_frame, text="Notify students (feedback files only)",
+        ttk.Checkbutton(config_frame, text="Notify students (feedback files and grades)",
                         variable=self.notify_students).grid(row=9, column=1, padx=5, sticky="w")
+
+        ttk.Label(config_frame, text="Grades File:").grid(row=10, column=0, padx=5, pady=5, sticky="w")
+        ttk.Entry(config_frame, textvariable=self.grades_path, width=40).grid(row=10, column=1, padx=5, pady=5, sticky="we")
+        ttk.Button(config_frame, text="Browse", command=self.browse_grades).grid(row=10, column=2, padx=5, pady=5)
 
         # Buttons frame
         button_frame = ttk.Frame(main_frame)
@@ -167,6 +237,13 @@ class MoodleUploaderApp:
         if folder:
             self.folder_path.set(folder)
     
+    def browse_grades(self):
+        path = filedialog.askopenfilename(
+            filetypes=[("Excel or CSV", "*.xlsx *.xlsm *.csv"), ("All files", "*.*")])
+        if path:
+            self.grades_path.set(path)
+            self.mode.set("grades")
+
     def save_config(self):
         config = {
             "moodle_url": self.moodle_url.get(),
@@ -175,7 +252,8 @@ class MoodleUploaderApp:
             "assignment_id": self.assignment_id.get(),
             "folder_path": self.folder_path.get(),
             "extensions": self.extensions.get(),
-            "mode": self.mode.get()
+            "mode": self.mode.get(),
+            "grades_path": self.grades_path.get()
         }
         
         try:
@@ -198,6 +276,7 @@ class MoodleUploaderApp:
                 self.folder_path.set(config.get("folder_path", ""))
                 self.extensions.set(config.get("extensions", DEFAULT_EXTENSIONS))
                 self.mode.set(config.get("mode", "submission"))
+                self.grades_path.set(config.get("grades_path", ""))
             self.log_message("Configuration loaded successfully!")
         except FileNotFoundError:
             self.log_message("No saved configuration found.")
@@ -247,8 +326,11 @@ class MoodleUploaderApp:
         report += f"Moodle URL: {self.moodle_url.get()}\n"
         report += f"Course ID: {self.course_id.get()}\n"
         report += f"Assignment ID: {self.assignment_id.get()}\n"
-        report += f"Folder: {self.folder_path.get()}\n"
-        report += f"Uploaded as: {'feedback files' if self.mode.get() == 'feedback' else 'student submissions'}\n\n"
+        if self.mode.get() == "grades":
+            report += f"Grades file: {self.grades_path.get()}\n"
+        else:
+            report += f"Folder: {self.folder_path.get()}\n"
+        report += f"Uploaded as: { {'feedback': 'feedback files', 'grades': 'grades'}.get(self.mode.get(), 'student submissions')}\n\n"
         
         report += f"Total files processed: {total_files}\n"
         report += f"Successful uploads: {len(successful_uploads)}\n"
@@ -287,13 +369,14 @@ class MoodleUploaderApp:
             return
             
         # Validate inputs
-        if not all([self.moodle_url.get(), self.username.get(), self.password.get(), 
-                   self.course_id.get(), self.assignment_id.get(), self.folder_path.get()]):
+        source = self.grades_path if self.mode.get() == "grades" else self.folder_path
+        if not all([self.moodle_url.get(), self.username.get(), self.password.get(),
+                   self.course_id.get(), self.assignment_id.get(), source.get()]):
             messagebox.showerror("Error", "Please fill all fields!")
             return
         
-        if not os.path.exists(self.folder_path.get()):
-            messagebox.showerror("Error", "Selected folder does not exist!")
+        if not os.path.exists(source.get()):
+            messagebox.showerror("Error", "The selected folder or grades file does not exist!")
             return
 
         url = self.moodle_url.get().strip().rstrip("/")
@@ -756,10 +839,27 @@ class MoodleUploaderApp:
         return [el.get_attribute("textContent").strip()
                 for el in box.find_elements(By.CSS_SELECTOR, ".fp-content .fp-filename")]
 
-    def open_feedback_box(self, user_id):
-        """Open one student's grading screen and return their feedback file box."""
+    def open_grader(self, user_id):
         self.driver.get(f"{self.moodle_url.get()}/mod/assign/view.php"
                         f"?id={self.assignment_id.get()}&action=grader&userid={user_id}")
+
+    def confirm_student(self, user_id):
+        """Make sure the grading screen is still showing the intended student.
+
+        Moodle's grading filters can move it to someone else.
+        """
+        selector = f"[data-action='change-user'][data-selected='{user_id}']"
+        try:
+            WebDriverWait(self.driver, 30).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, selector))
+            )
+        except TimeoutException:
+            raise Exception("the grading screen is not showing this student - "
+                            "reset the grading filters in Moodle and try again")
+
+    def open_feedback_box(self, user_id):
+        """Open one student's grading screen and return their feedback file box."""
+        self.open_grader(user_id)
         # The grading panel loads after the page does. The element name carries
         # the user id, so this cannot pick up another student's box.
         selector = f"[id^='fitem_id_files_{user_id}_filemanager']"
@@ -773,8 +873,75 @@ class MoodleUploaderApp:
         WebDriverWait(self.driver, 30).until(
             lambda d: box.find_elements(By.CSS_SELECTOR, ".filemanager:not(.fm-loading)")
         )
+        self.confirm_student(user_id)
         time.sleep(1)
         return box
+
+    def open_grade_field(self, user_id):
+        """Open one student's grading screen and return the grade input."""
+        self.open_grader(user_id)
+        try:
+            field = WebDriverWait(self.driver, 30).until(
+                EC.element_to_be_clickable((By.CSS_SELECTOR, "form.gradeform input[name='grade']"))
+            )
+        except TimeoutException:
+            raise Exception("no editable grade box - the grade may be locked, or the "
+                            "assignment uses a scale or rubric instead of points")
+        self.confirm_student(user_id)
+        time.sleep(1)
+        return field
+
+    def upload_grade(self, user_id, grade):
+        """Type a grade into one student's grading screen, save, and verify it."""
+        field = self.open_grade_field(user_id)
+
+        for label in self.driver.find_elements(By.CSS_SELECTOR, "[id^='fitem_id_grade']"):
+            limit = re.search(r"out of\s+([0-9]+(?:\.[0-9]+)?)", label.text)
+            if limit and grade > float(limit.group(1)):
+                raise Exception(f"grade {grade:g} is more than the maximum of {limit.group(1)}")
+
+        def same(value):
+            try:
+                return abs(float(value.strip()) - grade) < 0.005
+            except ValueError:
+                return False
+
+        before = field.get_attribute("value").strip()
+        if same(before):
+            self.log_message("  Grade is already correct, nothing to change")
+            return
+        if before:
+            self.log_message(f"  Replacing existing grade {before} with {grade:g}")
+
+        field.clear()
+        field.send_keys(f"{grade:g}")
+        self.save_grading_form(user_id)
+
+        if not same(self.open_grade_field(user_id).get_attribute("value")):
+            raise Exception("the grade is not shown after saving")
+
+    def save_grading_form(self, user_id):
+        self.confirm_student(user_id)
+
+        # Set the notification choice explicitly; Moodle may pre-tick it.
+        for tick in self.driver.find_elements(
+                By.CSS_SELECTOR, "[data-region='grading-actions-form'] [name='sendstudentnotifications']"):
+            if tick.is_enabled() and tick.is_selected() != self.notify_students.get():
+                self.safe_click(tick)
+
+        self.log_message("  Saving changes...")
+        self.safe_click(WebDriverWait(self.driver, 15).until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, "[name='savechanges']"))
+        ))
+        try:
+            toast = WebDriverWait(self.driver, 30).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, ".toast"))
+            )
+        except TimeoutException:
+            raise Exception("Moodle did not confirm the save")
+        if "danger" in (toast.get_attribute("class") or ""):
+            raise Exception("Moodle reported an error saving - open this student in "
+                            "Moodle and check the grading form")
 
     def first_visible(self, selector):
         for element in self.driver.find_elements(By.CSS_SELECTOR, selector):
@@ -825,25 +992,7 @@ class MoodleUploaderApp:
         except TimeoutException:
             raise Exception("Moodle did not accept the file (check its size and type)")
 
-        # Set the notification choice explicitly; Moodle may pre-tick it.
-        for tick in self.driver.find_elements(
-                By.CSS_SELECTOR, "[data-region='grading-actions-form'] [name='sendstudentnotifications']"):
-            if tick.is_enabled() and tick.is_selected() != self.notify_students.get():
-                self.safe_click(tick)
-
-        self.log_message("  Saving changes...")
-        self.safe_click(WebDriverWait(self.driver, 15).until(
-            EC.element_to_be_clickable((By.CSS_SELECTOR, "[name='savechanges']"))
-        ))
-        try:
-            toast = WebDriverWait(self.driver, 30).until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, ".toast"))
-            )
-        except TimeoutException:
-            raise Exception("Moodle did not confirm the save")
-        if "danger" in (toast.get_attribute("class") or ""):
-            raise Exception("Moodle reported an error saving - open this student in "
-                            "Moodle and check the grading form")
+        self.save_grading_form(user_id)
 
         # Reload and look for the file: the only proof it was really stored.
         if filename not in self.feedback_filenames(self.open_feedback_box(user_id)):
@@ -905,7 +1054,15 @@ class MoodleUploaderApp:
             self.wait_for_grading_table()
 
             # 3. GET LIST OF FILES
-            files, skipped = self.collect_files()
+            grades, rejected = {}, []
+            if self.mode.get() == "grades":
+                rows, rejected = read_grades(self.grades_path.get())
+                grades = {f"grade {grade:g} for {user}": (user, grade) for user, grade in rows}
+                files, skipped = list(grades), []
+                for who, why in rejected:
+                    self.log_message(f"  Not uploading {who}: {why}")
+            else:
+                files, skipped = self.collect_files()
             total_files = len(files)
 
             if skipped:
@@ -915,6 +1072,10 @@ class MoodleUploaderApp:
                 if len(skipped) > 10:
                     self.log_message(f"  ... and {len(skipped) - 10} more")
 
+            if total_files == 0 and self.mode.get() == "grades":
+                self.log_message("No usable grades found in the file.")
+                return
+
             if total_files == 0:
                 self.log_message(
                     "No matching files found. Check the folder, and the "
@@ -922,16 +1083,17 @@ class MoodleUploaderApp:
                 )
                 return
 
-            self.log_message(f"Found {total_files} file(s) to upload.")
+            self.log_message(f"Found {total_files} item(s) to upload.")
 
             # Moodle applies its own restriction per assignment; report it so a
             # rejection is understandable rather than mysterious.
-            restriction = self.check_accepted_types()
+            restriction = None if grades else self.check_accepted_types()
             if restriction:
                 self.log_message(f"Moodle reports for this assignment: {restriction}")
             
             successful_uploads = []
-            failed_uploads = []
+            failed_uploads = [("grades file", who, why) for who, why in rejected]
+            total_files += len(rejected)
             
             # 4. PROCESS EACH FILE
             for i, filename in enumerate(files):
@@ -940,19 +1102,22 @@ class MoodleUploaderApp:
                     break
                     
                 # Update progress
-                progress = (i / total_files) * 100
+                progress = (i / len(files)) * 100
                 self.progress["value"] = progress
                 self.root.update_idletasks()
                 
                 # Extract username from filename
-                username = self.extract_username_from_filename(filename)
+                if grades:
+                    username, grade = grades[filename]
+                else:
+                    username = self.extract_username_from_filename(filename)
                 full_file_path = os.path.join(self.folder_path.get(), filename)
-                self.log_message(f"\n=== Processing Username: {username} ({i+1}/{total_files}) ===")
+                self.log_message(f"\n=== Processing Username: {username} ({i+1}/{len(files)}) ===")
 
                 try:
                     # Cheap checks first, so an unusable file fails here with a
                     # clear reason rather than deep inside the browser session.
-                    problem = self.check_file_readable(full_file_path)
+                    problem = None if grades else self.check_file_readable(full_file_path)
                     if problem:
                         raise Exception(problem)
 
@@ -961,9 +1126,14 @@ class MoodleUploaderApp:
                     student_row = self.find_student_row_by_username(username)
                     self.log_message(f"  Found row for username: {username}")
 
-                    if self.mode.get() == "feedback":
+                    if self.mode.get() in ("feedback", "grades"):
                         user_id = student_row.find_element(
                             By.CSS_SELECTOR, "input[name='selectedusers']").get_attribute("value")
+                    if grades:
+                        self.upload_grade(user_id, grade)
+                        self.log_message(f"  ✅ Grade {grade:g} saved for username: {username}")
+                        successful_uploads.append((filename, username))
+                    elif self.mode.get() == "feedback":
                         self.upload_feedback(user_id, full_file_path, filename)
                         self.log_message(f"  ✅ Feedback file saved for username: {username}")
                         successful_uploads.append((filename, username))
