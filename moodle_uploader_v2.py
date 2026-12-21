@@ -58,6 +58,8 @@ class MoodleUploaderApp:
         self.assignment_id = tk.StringVar(value="")
         self.folder_path = tk.StringVar(value="")
         self.extensions = tk.StringVar(value=DEFAULT_EXTENSIONS)
+        self.mode = tk.StringVar(value="submission")  # or "feedback"
+        self.notify_students = tk.BooleanVar(value=False)
 
         # Status variables
         self.is_running = False
@@ -121,6 +123,17 @@ class MoodleUploaderApp:
                   text="Space or comma separated. Moodle still applies its own limit per assignment.",
                   foreground="#57606a").grid(row=7, column=1, padx=5, sticky="w")
         
+        # What the files are
+        ttk.Label(config_frame, text="Upload as:").grid(row=8, column=0, padx=5, pady=5, sticky="w")
+        mode_frame = ttk.Frame(config_frame)
+        mode_frame.grid(row=8, column=1, padx=5, pady=5, sticky="w")
+        ttk.Radiobutton(mode_frame, text="Student submissions", value="submission",
+                        variable=self.mode).pack(side=tk.LEFT, padx=(0, 15))
+        ttk.Radiobutton(mode_frame, text="Feedback files", value="feedback",
+                        variable=self.mode).pack(side=tk.LEFT)
+        ttk.Checkbutton(config_frame, text="Notify students (feedback files only)",
+                        variable=self.notify_students).grid(row=9, column=1, padx=5, sticky="w")
+
         # Buttons frame
         button_frame = ttk.Frame(main_frame)
         button_frame.grid(row=2, column=0, columnspan=3, pady=10)
@@ -161,7 +174,8 @@ class MoodleUploaderApp:
             "course_id": self.course_id.get(),
             "assignment_id": self.assignment_id.get(),
             "folder_path": self.folder_path.get(),
-            "extensions": self.extensions.get()
+            "extensions": self.extensions.get(),
+            "mode": self.mode.get()
         }
         
         try:
@@ -183,6 +197,7 @@ class MoodleUploaderApp:
                 self.assignment_id.set(config.get("assignment_id", ""))
                 self.folder_path.set(config.get("folder_path", ""))
                 self.extensions.set(config.get("extensions", DEFAULT_EXTENSIONS))
+                self.mode.set(config.get("mode", "submission"))
             self.log_message("Configuration loaded successfully!")
         except FileNotFoundError:
             self.log_message("No saved configuration found.")
@@ -232,7 +247,8 @@ class MoodleUploaderApp:
         report += f"Moodle URL: {self.moodle_url.get()}\n"
         report += f"Course ID: {self.course_id.get()}\n"
         report += f"Assignment ID: {self.assignment_id.get()}\n"
-        report += f"Folder: {self.folder_path.get()}\n\n"
+        report += f"Folder: {self.folder_path.get()}\n"
+        report += f"Uploaded as: {'feedback files' if self.mode.get() == 'feedback' else 'student submissions'}\n\n"
         
         report += f"Total files processed: {total_files}\n"
         report += f"Successful uploads: {len(successful_uploads)}\n"
@@ -735,6 +751,104 @@ class MoodleUploaderApp:
             except Exception as direct_error:
                 raise Exception(f"Failed to navigate to submission page: {str(direct_error)}")
 
+    def feedback_filenames(self, box):
+        """Names of the files currently shown in a Moodle file manager."""
+        return [el.get_attribute("textContent").strip()
+                for el in box.find_elements(By.CSS_SELECTOR, ".fp-content .fp-filename")]
+
+    def open_feedback_box(self, user_id):
+        """Open one student's grading screen and return their feedback file box."""
+        self.driver.get(f"{self.moodle_url.get()}/mod/assign/view.php"
+                        f"?id={self.assignment_id.get()}&action=grader&userid={user_id}")
+        # The grading panel loads after the page does. The element name carries
+        # the user id, so this cannot pick up another student's box.
+        selector = f"[id^='fitem_id_files_{user_id}_filemanager']"
+        try:
+            box = WebDriverWait(self.driver, 30).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, selector))
+            )
+        except TimeoutException:
+            raise Exception("no feedback file box on the grading screen - check that "
+                            "'Feedback files' is enabled in the assignment settings")
+        WebDriverWait(self.driver, 30).until(
+            lambda d: box.find_elements(By.CSS_SELECTOR, ".filemanager:not(.fm-loading)")
+        )
+        time.sleep(1)
+        return box
+
+    def first_visible(self, selector):
+        for element in self.driver.find_elements(By.CSS_SELECTOR, selector):
+            if element.is_displayed():
+                return element
+        return None
+
+    def upload_feedback(self, user_id, full_file_path, filename):
+        """Add one file to a student's feedback files, save, and verify it."""
+        box = self.open_feedback_box(user_id)
+
+        add_button = WebDriverWait(self.driver, 15).until(
+            lambda d: box.find_element(By.CSS_SELECTOR, ".fp-btn-add a, .fp-btn-add")
+        )
+        self.safe_click(add_button)
+
+        # Moodle reopens the file picker on whichever source was used last, so
+        # switch to "Upload a file" if the file field is not there.
+        def file_input(driver):
+            found = driver.find_elements(By.CSS_SELECTOR, "input[name='repo_upload_file']")
+            if found:
+                return found[-1]
+            for repo in driver.find_elements(By.CSS_SELECTOR, ".fp-repo"):
+                if repo.is_displayed() and "upload a file" in repo.text.lower():
+                    self.safe_click(repo.find_element(By.CSS_SELECTOR, "a"))
+                    time.sleep(1)
+            return False
+
+        self.log_message(f"  Uploading feedback file: {filename}")
+        WebDriverWait(self.driver, 20).until(file_input).send_keys(os.path.abspath(full_file_path))
+        self.safe_click(WebDriverWait(self.driver, 15).until(
+            lambda d: self.first_visible(".fp-upload-btn")
+        ))
+
+        # A file of the same name may already be there: replace it, so that
+        # corrected feedback can be re-uploaded.
+        def added(driver):
+            overwrite = self.first_visible(".fp-dlg-butoverwrite")
+            if overwrite:
+                self.log_message("  Replacing the existing file of the same name")
+                self.safe_click(overwrite)
+                return False
+            return (self.first_visible(".fp-upload-btn") is None
+                    and filename in self.feedback_filenames(box))
+
+        try:
+            WebDriverWait(self.driver, 60).until(added)
+        except TimeoutException:
+            raise Exception("Moodle did not accept the file (check its size and type)")
+
+        # Set the notification choice explicitly; Moodle may pre-tick it.
+        for tick in self.driver.find_elements(
+                By.CSS_SELECTOR, "[data-region='grading-actions-form'] [name='sendstudentnotifications']"):
+            if tick.is_enabled() and tick.is_selected() != self.notify_students.get():
+                self.safe_click(tick)
+
+        self.log_message("  Saving changes...")
+        self.safe_click(WebDriverWait(self.driver, 15).until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, "[name='savechanges']"))
+        ))
+        try:
+            toast = WebDriverWait(self.driver, 30).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, ".toast"))
+            )
+        except TimeoutException:
+            raise Exception("Moodle did not confirm the save")
+        if "danger" in (toast.get_attribute("class") or ""):
+            raise Exception("Moodle reported an error saving - open this student in "
+                            "Moodle and check the grading form")
+
+        # Reload and look for the file: the only proof it was really stored.
+        if filename not in self.feedback_filenames(self.open_feedback_box(user_id)):
+            raise Exception("file is not listed after saving")
+
     def run_upload(self):
         try:
             # Setup WebDriver with webdriver-manager
@@ -775,7 +889,8 @@ class MoodleUploaderApp:
             self.log_message("Login successful.")
 
             # 2. NAVIGATE TO THE ASSIGNMENT GRADING PAGE
-            grading_url = f"{self.moodle_url.get()}/mod/assign/view.php?id={self.assignment_id.get()}&action=grading"
+            # perpage=-1 lists every student, not only the first page of them.
+            grading_url = f"{self.moodle_url.get()}/mod/assign/view.php?id={self.assignment_id.get()}&action=grading&perpage=-1"
             self.log_message(f"Navigating to grading page: {grading_url}")
             self.driver.get(grading_url)
             
@@ -846,54 +961,61 @@ class MoodleUploaderApp:
                     student_row = self.find_student_row_by_username(username)
                     self.log_message(f"  Found row for username: {username}")
 
-                    # 6. CLICK THE EDIT SUBMISSION BUTTON
-                    self.click_edit_submission(student_row)
-
-                    # 7. UPLOAD THE FILE WITH IMPROVED HANDLING
-                    upload_success = self.upload_file_to_filepicker(full_file_path, filename)
-                    
-                    if not upload_success:
-                        raise Exception("File upload failed or file not found in manager after upload")
-                    
-                    # 8. SAVE CHANGES
-                    self.log_message("  Saving changes...")
-                    
-                    save_button = WebDriverWait(self.driver, 15).until(
-                        EC.element_to_be_clickable((By.CSS_SELECTOR, "input[type='submit'][value*='Save'], button[type='submit']"))
-                    )
-                    
-                    self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", save_button)
-                    time.sleep(1)
-                    
-                    self.log_message("  Clicking save button...")
-                    save_button.click()
-
-                    # 9. WAIT FOR CONFIRMATION
-                    self.log_message("  Waiting for save confirmation...")
-                    time.sleep(3)
-                    
-                    # Check for success with multiple indicators
-                    success_indicators = [
-                        ".alert-success",
-                        ".notifysuccess",
-                        ".success",
-                        "div[data-region='overlay']:not([style*='display: none'])",
-                        "body:not(.has-assignment-overlay)"
-                    ]
-                    
-                    success_found = any(self.driver.find_elements(By.CSS_SELECTOR, indicator) for indicator in success_indicators)
-                    
-                    if success_found or "view.php" in self.driver.current_url:
-                        self.log_message(f"  ✅ Successfully uploaded for username: {username}")
+                    if self.mode.get() == "feedback":
+                        user_id = student_row.find_element(
+                            By.CSS_SELECTOR, "input[name='selectedusers']").get_attribute("value")
+                        self.upload_feedback(user_id, full_file_path, filename)
+                        self.log_message(f"  ✅ Feedback file saved for username: {username}")
                         successful_uploads.append((filename, username))
                     else:
-                        # Check if we're back on the grading page
-                        try:
-                            self.wait_for_grading_table()
-                            self.log_message(f"  ✅ Successfully uploaded for username: {username} (implied by return to grading page)")
+                        # 6. CLICK THE EDIT SUBMISSION BUTTON
+                        self.click_edit_submission(student_row)
+
+                        # 7. UPLOAD THE FILE WITH IMPROVED HANDLING
+                        upload_success = self.upload_file_to_filepicker(full_file_path, filename)
+                    
+                        if not upload_success:
+                            raise Exception("File upload failed or file not found in manager after upload")
+                    
+                        # 8. SAVE CHANGES
+                        self.log_message("  Saving changes...")
+                    
+                        save_button = WebDriverWait(self.driver, 15).until(
+                            EC.element_to_be_clickable((By.CSS_SELECTOR, "input[type='submit'][value*='Save'], button[type='submit']"))
+                        )
+                    
+                        self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", save_button)
+                        time.sleep(1)
+                    
+                        self.log_message("  Clicking save button...")
+                        save_button.click()
+
+                        # 9. WAIT FOR CONFIRMATION
+                        self.log_message("  Waiting for save confirmation...")
+                        time.sleep(3)
+                    
+                        # Check for success with multiple indicators
+                        success_indicators = [
+                            ".alert-success",
+                            ".notifysuccess",
+                            ".success",
+                            "div[data-region='overlay']:not([style*='display: none'])",
+                            "body:not(.has-assignment-overlay)"
+                        ]
+                    
+                        success_found = any(self.driver.find_elements(By.CSS_SELECTOR, indicator) for indicator in success_indicators)
+                    
+                        if success_found or "view.php" in self.driver.current_url:
+                            self.log_message(f"  ✅ Successfully uploaded for username: {username}")
                             successful_uploads.append((filename, username))
-                        except (TimeoutException, NoSuchElementException):
-                            raise Exception("Save confirmation not found")
+                        else:
+                            # Check if we're back on the grading page
+                            try:
+                                self.wait_for_grading_table()
+                                self.log_message(f"  ✅ Successfully uploaded for username: {username} (implied by return to grading page)")
+                                successful_uploads.append((filename, username))
+                            except (TimeoutException, NoSuchElementException):
+                                raise Exception("Save confirmation not found")
 
                     # 10. GO BACK TO GRADING LIST
                     self.log_message("  Returning to grading list...")

@@ -130,6 +130,10 @@ $rows    </table>
       <li>Start the uploader and enter the Moodle address, your username and password.</li>
       <li>Enter the <strong>Course ID</strong> and <strong>Assignment ID</strong>. Both appear in
           the assignment&rsquo;s web address in Moodle.</li>
+      <li>Under <strong>Upload as</strong>, pick <strong>Student submissions</strong> or
+          <strong>Feedback files</strong>. Feedback files are named after the student in the same
+          way, and the assignment must have &ldquo;Feedback files&rdquo; enabled. Students are not
+          notified unless you tick <strong>Notify students</strong>.</li>
       <li>Choose the folder, check the <strong>File Types</strong> box, and select
           <strong>Start Upload</strong>.</li>
       <li>When it finishes, use <strong>Download Report</strong> to save a record of what
